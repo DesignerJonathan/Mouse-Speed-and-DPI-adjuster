@@ -1,0 +1,17 @@
+# Build outputs
+*.exe
+*.pdb
+*.dll
+
+# Local app state
+UgreenMouseFix.config.json
+UgreenMouseFix.command
+UgreenMouseFix.log
+
+# Windows clutter
+Thumbs.db
+Desktop.ini
+
+# Editor folders
+.vs/
+.vscode/
