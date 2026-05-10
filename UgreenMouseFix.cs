@@ -57,7 +57,13 @@ internal sealed class ScalerContext : ApplicationContext
     private LearnForm learnForm;
     private DevicePickerForm pickerForm;
     private CalibrationForm calibrationForm;
+    private SimpleDpiForm simpleDpiForm;
     private bool learning;
+    private bool simpleDpiRecording;
+    private string simpleDpiDeviceName = "";
+    private double simpleDpiDistance;
+    private double simpleDpiTarget;
+    private double simpleDpiDistanceCm;
     private bool scalingPausedForMatching;
     private int calibrationStage;
     private string calibrationDeviceName = "";
@@ -102,7 +108,7 @@ internal sealed class ScalerContext : ApplicationContext
             startupTimer.Stop();
             if (showPickerOnStart || string.IsNullOrWhiteSpace(config.DeviceName))
             {
-                ShowDevicePicker();
+                ShowSimpleDpiForm();
             }
             else
             {
@@ -130,6 +136,7 @@ internal sealed class ScalerContext : ApplicationContext
             if (learnForm != null) learnForm.Dispose();
             if (pickerForm != null) pickerForm.Dispose();
             if (calibrationForm != null) calibrationForm.Dispose();
+            if (simpleDpiForm != null) simpleDpiForm.Dispose();
             window.Dispose();
         }
         base.Dispose(disposing);
@@ -148,6 +155,10 @@ internal sealed class ScalerContext : ApplicationContext
         if (calibrationForm != null && !calibrationForm.IsDisposed)
         {
             calibrationForm.Close();
+        }
+        if (simpleDpiForm != null && !simpleDpiForm.IsDisposed)
+        {
+            simpleDpiForm.Close();
         }
         base.ExitThreadCore();
     }
@@ -176,7 +187,7 @@ internal sealed class ScalerContext : ApplicationContext
             File.Delete(commandPath);
             if (string.Equals(command, "select", StringComparison.OrdinalIgnoreCase))
             {
-                ShowDevicePicker();
+                ShowSimpleDpiForm();
             }
         }
         catch (Exception ex)
@@ -205,9 +216,9 @@ internal sealed class ScalerContext : ApplicationContext
         selectItem.Click += delegate { ShowDevicePicker(); };
         menu.Items.Add(selectItem);
 
-        ToolStripMenuItem matchItem = new ToolStripMenuItem("Match another mouse...");
-        matchItem.Click += delegate { ShowCalibrationForm(); };
-        menu.Items.Add(matchItem);
+        ToolStripMenuItem dpiItem = new ToolStripMenuItem("Set target DPI...");
+        dpiItem.Click += delegate { ShowSimpleDpiForm(); };
+        menu.Items.Add(dpiItem);
 
         ToolStripMenuItem learnItem = new ToolStripMenuItem("Detect mouse by movement");
         learnItem.Click += delegate { BeginLearning(); };
@@ -319,6 +330,71 @@ internal sealed class ScalerContext : ApplicationContext
         tray.ShowBalloonTip(2500, "UGREEN Mouse Fix", status, ToolTipIcon.Info);
     }
 
+    private void ShowSimpleDpiForm()
+    {
+        learning = false;
+        scalingPausedForMatching = true;
+        status = "Scaling paused while setting target DPI";
+
+        if (learnForm != null && !learnForm.IsDisposed) learnForm.Close();
+        if (pickerForm != null && !pickerForm.IsDisposed) pickerForm.Close();
+        if (calibrationForm != null && !calibrationForm.IsDisposed) calibrationForm.Close();
+
+        if (simpleDpiForm != null && !simpleDpiForm.IsDisposed)
+        {
+            simpleDpiForm.LoadDevices(RawInputWindow.GetMouseDeviceNames(), config.DeviceName);
+            simpleDpiForm.Activate();
+            return;
+        }
+
+        simpleDpiForm = new SimpleDpiForm();
+        simpleDpiForm.MeasureRequested += delegate(object sender, SimpleDpiMeasureEventArgs e)
+        {
+            simpleDpiRecording = true;
+            simpleDpiDeviceName = e.DeviceName;
+            simpleDpiTarget = e.TargetDpi;
+            simpleDpiDistanceCm = e.DistanceCm;
+            simpleDpiDistance = 0;
+            simpleDpiForm.SetRecording(0);
+        };
+        simpleDpiForm.MeasureFinished += delegate
+        {
+            FinishSimpleDpiMeasurement();
+        };
+        simpleDpiForm.FormClosed += delegate
+        {
+            simpleDpiRecording = false;
+            simpleDpiDeviceName = "";
+            scalingPausedForMatching = false;
+            status = "Scaling selected mouse at " + Math.Round(config.Scale * 100) + "%";
+            simpleDpiForm = null;
+        };
+        simpleDpiForm.LoadDevices(RawInputWindow.GetMouseDeviceNames(), config.DeviceName);
+        simpleDpiForm.Show();
+        simpleDpiForm.WindowState = FormWindowState.Normal;
+        simpleDpiForm.BringToFront();
+        simpleDpiForm.Activate();
+        Log("SimpleDpiForm shown. Visible=" + simpleDpiForm.Visible + " Handle=" + simpleDpiForm.Handle);
+    }
+
+    private void FinishSimpleDpiMeasurement()
+    {
+        simpleDpiRecording = false;
+        double measuredDpi = CountsToDpi(simpleDpiDistance, simpleDpiDistanceCm);
+        double scale = measuredDpi <= 0 ? 1.0 : Math.Max(0.1, Math.Min(1.0, simpleDpiTarget / measuredDpi));
+        ApplyCalibration(simpleDpiDeviceName, "Target " + Math.Round(simpleDpiTarget) + " DPI", scale);
+        if (simpleDpiForm != null && !simpleDpiForm.IsDisposed)
+        {
+            simpleDpiForm.SetResult(measuredDpi, scale);
+        }
+    }
+
+    private static double CountsToDpi(double counts, double distanceCm)
+    {
+        double inches = distanceCm / 2.54;
+        if (inches <= 0) return 0;
+        return counts / inches;
+    }
     private void ShowCalibrationForm()
     {
         learning = false;
@@ -402,6 +478,18 @@ internal sealed class ScalerContext : ApplicationContext
             return;
         }
 
+        if (simpleDpiRecording)
+        {
+            if (string.Equals(deviceName, simpleDpiDeviceName, StringComparison.OrdinalIgnoreCase))
+            {
+                simpleDpiDistance += Math.Sqrt((double)dx * dx + (double)dy * dy);
+                if (simpleDpiForm != null && !simpleDpiForm.IsDisposed)
+                {
+                    simpleDpiForm.SetRecording(simpleDpiDistance);
+                }
+            }
+            return;
+        }
         if (calibrationStage != 0)
         {
             if (string.Equals(deviceName, calibrationDeviceName, StringComparison.OrdinalIgnoreCase))
@@ -469,6 +557,224 @@ internal sealed class ScalerContext : ApplicationContext
     }
 }
 
+internal sealed class SimpleDpiMeasureEventArgs : EventArgs
+{
+    public readonly string DeviceName;
+    public readonly double TargetDpi;
+    public readonly double DistanceCm;
+
+    public SimpleDpiMeasureEventArgs(string deviceName, double targetDpi, double distanceCm)
+    {
+        DeviceName = deviceName;
+        TargetDpi = targetDpi;
+        DistanceCm = distanceCm;
+    }
+}
+
+internal sealed class SimpleDpiForm : Form
+{
+    private readonly ComboBox mouseCombo;
+    private readonly NumericUpDown targetDpi;
+    private readonly NumericUpDown distanceCm;
+    private readonly Label status;
+    private readonly Button measure;
+    private readonly Button close;
+    private readonly System.Windows.Forms.Timer measureTimer;
+    private int secondsLeft;
+
+    public event EventHandler<SimpleDpiMeasureEventArgs> MeasureRequested;
+    public event EventHandler MeasureFinished;
+
+    public SimpleDpiForm()
+    {
+        Text = "Set Target DPI";
+        StartPosition = FormStartPosition.CenterScreen;
+        Size = new Size(620, 300);
+        MinimumSize = new Size(560, 270);
+        TopMost = true;
+        ShowInTaskbar = true;
+
+        Label title = new Label();
+        title.Text = "Set a fixed DPI feel";
+        title.Font = new Font(SystemFonts.MessageBoxFont.FontFamily, 13, FontStyle.Bold);
+        title.Location = new Point(16, 14);
+        title.Size = new Size(540, 28);
+
+        Label help = new Label();
+        help.Text = "Choose a mouse and target DPI. Current slowdown is paused here. Press measure, then move that mouse across the measured distance while the timer runs.";
+        help.Location = new Point(18, 48);
+        help.Size = new Size(560, 44);
+
+        Label mouseLabel = new Label();
+        mouseLabel.Text = "Mouse";
+        mouseLabel.Location = new Point(20, 105);
+        mouseLabel.Size = new Size(110, 22);
+
+        mouseCombo = new ComboBox();
+        mouseCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+        mouseCombo.Location = new Point(135, 102);
+        mouseCombo.Size = new Size(430, 24);
+
+        Label dpiLabel = new Label();
+        dpiLabel.Text = "Target DPI";
+        dpiLabel.Location = new Point(20, 140);
+        dpiLabel.Size = new Size(110, 22);
+
+        targetDpi = new NumericUpDown();
+        targetDpi.Minimum = 100;
+        targetDpi.Maximum = 12000;
+        targetDpi.Increment = 50;
+        targetDpi.Value = 800;
+        targetDpi.Location = new Point(135, 138);
+        targetDpi.Size = new Size(95, 24);
+
+        Label distanceLabel = new Label();
+        distanceLabel.Text = "Move distance";
+        distanceLabel.Location = new Point(255, 140);
+        distanceLabel.Size = new Size(100, 22);
+
+        distanceCm = new NumericUpDown();
+        distanceCm.DecimalPlaces = 1;
+        distanceCm.Minimum = 1;
+        distanceCm.Maximum = 100;
+        distanceCm.Value = 10;
+        distanceCm.Location = new Point(360, 138);
+        distanceCm.Size = new Size(80, 24);
+
+        Label cmLabel = new Label();
+        cmLabel.Text = "cm";
+        cmLabel.Location = new Point(446, 140);
+        cmLabel.Size = new Size(40, 22);
+
+        status = new Label();
+        status.Text = "Ready.";
+        status.Location = new Point(20, 180);
+        status.Size = new Size(550, 34);
+
+        measure = new Button();
+        measure.Text = "Measure and apply";
+        measure.Location = new Point(350, 222);
+        measure.Size = new Size(125, 28);
+        measure.Click += delegate { StartMeasure(); };
+
+        close = new Button();
+        close.Text = "Close";
+        close.Location = new Point(485, 222);
+        close.Size = new Size(86, 28);
+        close.Click += delegate { Close(); };
+
+        measureTimer = new System.Windows.Forms.Timer();
+        measureTimer.Interval = 1000;
+        measureTimer.Tick += delegate
+        {
+            secondsLeft--;
+            if (secondsLeft <= 0)
+            {
+                measureTimer.Stop();
+                SetBusy(false);
+                if (MeasureFinished != null) MeasureFinished(this, EventArgs.Empty);
+            }
+            else
+            {
+                status.Text = "Measuring... " + secondsLeft + " seconds left. Keep moving across the measured distance.";
+            }
+        };
+
+        Controls.Add(title);
+        Controls.Add(help);
+        Controls.Add(mouseLabel);
+        Controls.Add(mouseCombo);
+        Controls.Add(dpiLabel);
+        Controls.Add(targetDpi);
+        Controls.Add(distanceLabel);
+        Controls.Add(distanceCm);
+        Controls.Add(cmLabel);
+        Controls.Add(status);
+        Controls.Add(measure);
+        Controls.Add(close);
+    }
+
+    public void LoadDevices(List<string> deviceNames, string currentDevice)
+    {
+        mouseCombo.Items.Clear();
+        for (int i = 0; i < deviceNames.Count; i++)
+        {
+            mouseCombo.Items.Add(new SimpleDeviceItem(deviceNames[i], i + 1));
+            if (string.Equals(deviceNames[i], currentDevice, StringComparison.OrdinalIgnoreCase))
+            {
+                mouseCombo.SelectedIndex = i;
+            }
+        }
+        if (mouseCombo.SelectedIndex < 0 && mouseCombo.Items.Count > 0) mouseCombo.SelectedIndex = 0;
+        measure.Enabled = mouseCombo.Items.Count > 0;
+    }
+
+    public void SetRecording(double counts)
+    {
+        if (InvokeRequired)
+        {
+            BeginInvoke(new Action<double>(SetRecording), counts);
+            return;
+        }
+        status.Text = "Measuring... raw movement " + Math.Round(counts) + " counts.";
+    }
+
+    public void SetResult(double measuredDpi, double scale)
+    {
+        if (InvokeRequired)
+        {
+            BeginInvoke(new Action<double, double>(SetResult), measuredDpi, scale);
+            return;
+        }
+        status.Text = "Saved. Estimated " + Math.Round(measuredDpi) + " DPI, applying " + Math.Round(scale * 100) + "% for target " + Math.Round((double)targetDpi.Value) + " DPI.";
+    }
+
+    private void StartMeasure()
+    {
+        SimpleDeviceItem item = mouseCombo.SelectedItem as SimpleDeviceItem;
+        if (item == null)
+        {
+            MessageBox.Show(this, "Choose a mouse first.", "UGREEN Mouse Fix", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        SetBusy(true);
+        secondsLeft = 5;
+        status.Text = "Measuring... 5 seconds left. Move the mouse about " + distanceCm.Value + " cm.";
+        if (MeasureRequested != null) MeasureRequested(this, new SimpleDpiMeasureEventArgs(item.DeviceName, (double)targetDpi.Value, (double)distanceCm.Value));
+        measureTimer.Start();
+    }
+
+    private void SetBusy(bool busy)
+    {
+        mouseCombo.Enabled = !busy;
+        targetDpi.Enabled = !busy;
+        distanceCm.Enabled = !busy;
+        measure.Enabled = !busy;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) measureTimer.Dispose();
+        base.Dispose(disposing);
+    }
+
+    private sealed class SimpleDeviceItem
+    {
+        public readonly string DeviceName;
+        private readonly int number;
+
+        public SimpleDeviceItem(string deviceName, int number)
+        {
+            DeviceName = deviceName;
+            this.number = number;
+        }
+
+        public override string ToString()
+        {
+            return number + ". " + DeviceName;
+        }
+    }
+}
 internal sealed class DeviceChosenEventArgs : EventArgs
 {
     public readonly string DeviceName;
@@ -1392,3 +1698,8 @@ internal static class NativeMethods
         SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
     }
 }
+
+
+
+
+
